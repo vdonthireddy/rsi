@@ -12,7 +12,7 @@ import hashlib
 from pathlib import Path
 from typing import Iterable
 
-HARD_MAX_CYCLES = 5
+HARD_MAX_CYCLES = 20
 MAX_AVG_LATENCY_MS = 50.0
 MIN_SCORE_IMPROVEMENT = 1e-6
 

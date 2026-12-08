@@ -170,3 +170,26 @@ Every LLM-generated candidate goes through the exact same AST safety check, subp
 2. **Add harder benchmark cases**: Edit `BENCHMARK_CASES` in `src/rsi_demo/evaluator.py` or `ROUTE_BENCHMARK_CASES` in `src/rsi_demo/route_evaluator.py`, and add matching invariants to `tests/test_solver.py` or `tests/test_route_solver.py`.
 3. **Add a custom proposer**: Implement the `Proposer` protocol in `src/rsi_demo/proposer.py` (`propose(cycle, current_source, report, history) -> Proposal`).
 4. **Never bypass `guardrails.py`**: Keep `HARD_MAX_CYCLES`, AST checks, and `LockedFileManifest` intact—treat `tests/` and evaluators as immutable ground truth during any improvement run.
+
+---
+
+## RSI Foundry (Visual Web UI & Docker)
+
+The repository also includes **RSI Foundry**, a FastAPI + WebSocket backend (`src/rsi_demo/foundry_server.py`) paired with a React/TypeScript node-and-arrow UI (`frontend/`) where you can watch code changes, diffs, test execution, and rollbacks live:
+
+- **20-Step Interactive Example (`password_validator`)**: Lets you toggle password strength rules (min length 8/12, uppercase, lowercase, digit, special chars, no spaces, no common words, no 3+ repeats, 2+ specials, no sequences) and run up to 20 progressive cycles (`HARD_MAX_CYCLES = 20`), including intentional contract regression and AST-guardrail demos.
+- **Custom Tasks**: Create and run custom Python tasks with your own starter code and JSON test cases via **+ New Task**.
+
+### Launch with Docker (Default)
+```bash
+./restart.sh
+```
+This builds the multi-stage `Dockerfile`, starts `docker-compose.yml` on port `8420`, and waits for `http://127.0.0.1:8420/api/health`.
+
+> **Note on Corporate Proxy / TLS Environments:** If `docker compose build` fails while pulling `node:22-alpine` or `python:3.13-slim` with `tls: failed to verify certificate: x509: “auth.docker.io” certificate is not trusted`, either configure Docker Desktop to trust your proxy/VPN root CA or use the local fallback below.
+
+### Launch Locally Without Docker (`--local`)
+```bash
+./restart.sh --local
+```
+This builds `frontend/dist`, runs `python3 -m pytest -v`, and starts the Foundry server directly on **http://127.0.0.1:8420**.

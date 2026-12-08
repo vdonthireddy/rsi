@@ -9,10 +9,13 @@ services:
     environment:
       RSI_HOST: "0.0.0.0"
       RSI_PORT: "8420"
+      RSI_IN_DOCKER: "1"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
       RSI_LLM_API_KEY: "${RSI_LLM_API_KEY:-}"
-      RSI_LLM_BASE_URL: "${RSI_LLM_BASE_URL:-https://api.openai.com/v1}"
-      RSI_LLM_MODEL: "${RSI_LLM_MODEL:-gpt-4o-mini}"
+      RSI_LLM_BASE_URL: "${RSI_LLM_BASE_URL:-http://host.docker.internal:11434/v1}"
+      RSI_LLM_MODEL: "${RSI_LLM_MODEL:-qwen3.8}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./runs:/app/runs
     restart: unless-stopped

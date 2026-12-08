@@ -11,6 +11,7 @@ from rsi_demo.custom_tasks import (
 )
 from rsi_demo.foundry_server import app
 from rsi_demo.loop import run_rsi_loop
+from rsi_demo.password_task import build_password_task_spec
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -78,4 +79,34 @@ def test_foundry_api_endpoints() -> None:
     tasks_resp = client.get("/api/tasks")
     assert tasks_resp.status_code == 200
     task_ids = {t["id"] for t in tasks_resp.json()["tasks"]}
-    assert {"text_parser", "route_optimizer", "task_scheduler"}.issubset(task_ids)
+    assert {"password_validator", "text_parser", "route_optimizer", "task_scheduler"}.issubset(task_ids)
+
+
+def test_password_validator_20_steps() -> None:
+    spec, _ = build_password_task_spec(
+        PROJECT_ROOT,
+        {
+            "min_length": 12,
+            "require_uppercase": True,
+            "require_lowercase": True,
+            "require_digit": True,
+            "require_special": True,
+            "disallow_spaces": True,
+            "disallow_common": True,
+            "disallow_repeats": True,
+            "require_two_specials": True,
+            "disallow_sequential": True,
+        },
+    )
+    summary = run_rsi_loop(
+        project_root=PROJECT_ROOT,
+        max_cycles=20,
+        run_id="test-password-20",
+        task_spec_override=spec,
+        stop_on_perfect_score=True,
+    )
+    assert summary.cycles_executed == 11
+    assert summary.final_score == 1.0
+    assert summary.final_accuracy == 1.0
+    assert summary.accepted_cycles >= 5
+    assert summary.rolled_back_cycles >= 2

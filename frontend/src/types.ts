@@ -7,6 +7,19 @@ export type NodeId =
   | 'gate_accept'
   | 'gate_rollback';
 
+export interface PasswordOptions {
+  min_length: number;
+  require_uppercase: boolean;
+  require_lowercase: boolean;
+  require_digit: boolean;
+  require_special: boolean;
+  disallow_spaces: boolean;
+  disallow_common: boolean;
+  disallow_repeats: boolean;
+  require_two_specials: boolean;
+  disallow_sequential: boolean;
+}
+
 export interface TaskItem {
   id: string;
   title: string;
@@ -15,6 +28,8 @@ export interface TaskItem {
   kind: 'builtin' | 'custom';
   baseline_code: string;
   supports_mock: boolean;
+  has_options?: boolean;
+  default_cycles?: number;
   test_cases?: Array<{
     case_id: string;
     tags?: string[];

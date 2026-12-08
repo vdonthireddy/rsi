@@ -19,20 +19,35 @@ import type {
   EvaluationReport,
   FoundryEvent,
   NodeId,
+  PasswordOptions,
   TaskItem,
 } from './types';
 
+const DEFAULT_PASSWORD_OPTIONS: PasswordOptions = {
+  min_length: 8,
+  require_uppercase: true,
+  require_lowercase: true,
+  require_digit: true,
+  require_special: true,
+  disallow_spaces: true,
+  disallow_common: true,
+  disallow_repeats: true,
+  require_two_specials: false,
+  disallow_sequential: false,
+};
+
 export default function App() {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
-  const [selectedTaskId, setSelectedTaskId] = useState<string>('text_parser');
+  const [selectedTaskId, setSelectedTaskId] = useState<string>('password_validator');
   const [backend, setBackend] = useState<'mock' | 'llm'>('mock');
-  const [maxCycles, setMaxCycles] = useState<number>(5);
+  const [maxCycles, setMaxCycles] = useState<number>(20);
   const [stepDelayMs, setStepDelayMs] = useState<number>(450);
+  const [passwordOptions, setPasswordOptions] = useState<PasswordOptions>(DEFAULT_PASSWORD_OPTIONS);
 
   const [showLlmConfig, setShowLlmConfig] = useState(false);
   const [llmApiKey, setLlmApiKey] = useState('');
-  const [llmBaseUrl, setLlmBaseUrl] = useState('https://api.openai.com/v1');
-  const [llmModel, setLlmModel] = useState('gpt-4o-mini');
+  const [llmBaseUrl, setLlmBaseUrl] = useState('http://127.0.0.1:11434/v1');
+  const [llmModel, setLlmModel] = useState('qwen3.8');
 
   const [customModalOpen, setCustomModalOpen] = useState(false);
 
@@ -230,14 +245,22 @@ export default function App() {
           max_cycles: maxCycles,
           step_delay_ms: stepDelayMs,
           step_mode: stepMode,
+          options: selectedTask.id === 'password_validator' ? passwordOptions : null,
           llm_api_key: llmApiKey || null,
           llm_base_url: llmBaseUrl || null,
           llm_model: llmModel || null,
         }),
       });
       if (!resp.ok) {
-        const msg = await resp.text();
-        throw new Error(msg || `HTTP ${resp.status}`);
+        const text = await resp.text();
+        let detail = text || `HTTP ${resp.status}`;
+        try {
+          const parsed = JSON.parse(text) as { detail?: string };
+          if (parsed.detail) detail = parsed.detail;
+        } catch {
+          // keep raw text
+        }
+        throw new Error(detail);
       }
       const data = (await resp.json()) as { run_id: string; status: string };
       setRunId(data.run_id);
@@ -272,8 +295,15 @@ export default function App() {
         body: JSON.stringify({ action }),
       });
       if (!resp.ok) {
-        const msg = await resp.text();
-        throw new Error(msg || `HTTP ${resp.status}`);
+        const text = await resp.text();
+        let detail = text || `HTTP ${resp.status}`;
+        try {
+          const parsed = JSON.parse(text) as { detail?: string };
+          if (parsed.detail) detail = parsed.detail;
+        } catch {
+          // keep raw text
+        }
+        throw new Error(detail);
       }
     } catch (err) {
       setUiError(err instanceof Error ? err.message : 'Control action failed');
@@ -309,6 +339,7 @@ export default function App() {
                 if (nextTask && !nextTask.supports_mock) {
                   setBackend('llm');
                 }
+                setMaxCycles(nextTask?.default_cycles ?? (nextId === 'password_validator' ? 20 : 5));
                 resetViewState();
               }}
             >
@@ -363,7 +394,7 @@ export default function App() {
               disabled={isRunningOrPaused}
               onChange={(e) => setMaxCycles(Number(e.target.value))}
             >
-              {[1, 2, 3, 4, 5].map((n) => (
+              {[1, 2, 3, 4, 5, 10, 15, 20].map((n) => (
                 <option key={n} value={n}>
                   {n}
                 </option>
@@ -461,6 +492,48 @@ export default function App() {
             <code className="entrypoint-badge">def {selectedTask.entrypoint}(...)</code>
           </div>
           <p>{selectedTask.description}</p>
+        </div>
+      )}
+
+      {selectedTask?.id === 'password_validator' && (
+        <div className="options-bar" aria-label="Password strength options">
+          <span className="options-bar-title">Strength Rules:</span>
+          <label className="option-check">
+            <input
+              type="checkbox"
+              disabled={isRunningOrPaused}
+              checked={passwordOptions.min_length >= 12}
+              onChange={(e) =>
+                setPasswordOptions((o) => ({ ...o, min_length: e.target.checked ? 12 : 8 }))
+              }
+            />
+            <span>Min Length 12+ (else 8)</span>
+          </label>
+          {(
+            [
+              ['require_uppercase', 'Uppercase (A-Z)'],
+              ['require_lowercase', 'Lowercase (a-z)'],
+              ['require_digit', 'Digit (0-9)'],
+              ['require_special', 'Special Char (!@#)'],
+              ['disallow_spaces', 'No Spaces'],
+              ['disallow_common', 'No Common Words'],
+              ['disallow_repeats', 'No 3+ Repeats'],
+              ['require_two_specials', '2+ Special Chars'],
+              ['disallow_sequential', 'No Sequences (1234/abcd)'],
+            ] as const
+          ).map(([key, label]) => (
+            <label key={key} className="option-check">
+              <input
+                type="checkbox"
+                disabled={isRunningOrPaused}
+                checked={Boolean(passwordOptions[key])}
+                onChange={(e) =>
+                  setPasswordOptions((o) => ({ ...o, [key]: e.target.checked }))
+                }
+              />
+              <span>{label}</span>
+            </label>
+          ))}
         </div>
       )}
 

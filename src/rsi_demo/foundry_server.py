@@ -28,6 +28,11 @@ from rsi_demo.custom_tasks import (
     save_custom_task,
 )
 from rsi_demo.loop import run_rsi_loop
+from rsi_demo.password_task import (
+    BASELINE_PASSWORD_CODE,
+    PasswordStrengthOptions,
+    build_password_task_spec,
+)
 from rsi_demo.tasks import TASKS, build_proposer
 
 
@@ -193,9 +198,10 @@ class CustomTaskRequest(BaseModel):
 class StartRunRequest(BaseModel):
     task: str = "text_parser"
     backend: str = "mock"
-    max_cycles: int = Field(default=5, ge=1, le=5)
+    max_cycles: int = Field(default=5, ge=1, le=20)
     step_delay_ms: int = Field(default=450, ge=0, le=5000)
     step_mode: bool = False
+    options: dict[str, Any] | None = None
     llm_api_key: str | None = None
     llm_base_url: str | None = None
     llm_model: str | None = None
@@ -228,7 +234,22 @@ def health() -> dict[str, str]:
 @app.get("/api/tasks")
 def get_tasks() -> dict[str, Any]:
     _ensure_sample_custom_task()
-    items: list[dict[str, Any]] = []
+    items: list[dict[str, Any]] = [
+        {
+            "id": "password_validator",
+            "title": "Password Strength Validator (20-Step Interactive)",
+            "description": (
+                "Iteratively build and harden validate_password(password) -> dict across up to 20 steps "
+                "using your selected strength rules (length, case, digits, specials, spaces, common words, repeats, sequences)."
+            ),
+            "entrypoint": "validate_password",
+            "kind": "builtin",
+            "baseline_code": BASELINE_PASSWORD_CODE,
+            "supports_mock": True,
+            "has_options": True,
+            "default_cycles": 20,
+        }
+    ]
     for key, spec in TASKS.items():
         meta = BUILTIN_TASK_DESCRIPTIONS.get(key, {})
         baseline_path = PROJECT_ROOT / spec.baseline_rel_path
@@ -298,24 +319,65 @@ def list_runs() -> dict[str, Any]:
     return {"runs": summaries[:20]}
 
 
+def _resolve_llm_base_url(raw_url: str | None) -> str | None:
+    if not raw_url:
+        return None
+    if os.environ.get("RSI_IN_DOCKER") == "1":
+        return (
+            raw_url.replace("://127.0.0.1:", "://host.docker.internal:")
+            .replace("://localhost:", "://host.docker.internal:")
+        )
+    return raw_url
+
+
 @app.post("/api/runs/start")
 def start_run(req: StartRunRequest) -> dict[str, Any]:
     run_id = f"foundry-{int(time.time())}-{uuid.uuid4().hex[:6]}"
     task_spec_override = None
     proposer = None
+    resolved_base_url = _resolve_llm_base_url(req.llm_base_url)
 
-    if req.task in TASKS:
+    if req.task == "password_validator":
+        spec, opts = build_password_task_spec(PROJECT_ROOT, req.options)
+        task_spec_override = spec
+        if req.backend == "llm":
+            try:
+                proposer = GenericLLMProposer(
+                    task_name="password_validator",
+                    task_description=(
+                        f"Implement validate_password(password: str) -> {{'valid': bool, 'failed_rules': list[str]}} "
+                        f"enforcing options: {opts}"
+                    ),
+                    entrypoint=spec.entrypoint,
+                    api_key=req.llm_api_key,
+                    base_url=resolved_base_url,
+                    model=req.llm_model,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{exc} Click the gear icon next to Backend to enter your API key, or switch Backend to 'Mock (Offline Demo)'.",
+                ) from exc
+        else:
+            proposer = spec.mock_proposer_factory()
+    elif req.task in TASKS:
         if req.backend == "llm":
             spec = TASKS[req.task]
             meta = BUILTIN_TASK_DESCRIPTIONS.get(req.task, {})
-            proposer = GenericLLMProposer(
-                task_name=req.task,
-                task_description=meta.get("description", req.task),
-                entrypoint=spec.entrypoint,
-                api_key=req.llm_api_key,
-                base_url=req.llm_base_url,
-                model=req.llm_model,
-            )
+            try:
+                proposer = GenericLLMProposer(
+                    task_name=req.task,
+                    task_description=meta.get("description", req.task),
+                    entrypoint=spec.entrypoint,
+                    api_key=req.llm_api_key,
+                    base_url=resolved_base_url,
+                    model=req.llm_model,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{exc} Click the gear icon next to Backend to enter your API key, or switch Backend to 'Mock (Offline Demo)'.",
+                ) from exc
         else:
             proposer = build_proposer(req.task, "mock")
     else:
@@ -325,14 +387,20 @@ def start_run(req: StartRunRequest) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         task_spec_override = build_custom_task_spec(custom)
         if req.backend == "llm":
-            proposer = GenericLLMProposer(
-                task_name=custom.name,
-                task_description=custom.description,
-                entrypoint=custom.entrypoint,
-                api_key=req.llm_api_key,
-                base_url=req.llm_base_url,
-                model=req.llm_model,
-            )
+            try:
+                proposer = GenericLLMProposer(
+                    task_name=custom.name,
+                    task_description=custom.description,
+                    entrypoint=custom.entrypoint,
+                    api_key=req.llm_api_key,
+                    base_url=resolved_base_url,
+                    model=req.llm_model,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{exc} Click the gear icon next to Backend to enter your API key, or switch Backend to 'Mock (Offline Demo)'.",
+                ) from exc
         else:
             proposer = task_spec_override.mock_proposer_factory()
 
@@ -360,6 +428,7 @@ def start_run(req: StartRunRequest) -> dict[str, Any]:
                 task_spec_override=task_spec_override,
                 event_callback=state.push_event,
                 control_hook=state.control_hook,
+                stop_on_perfect_score=True,
             )
             with state.lock:
                 state.status = "completed"

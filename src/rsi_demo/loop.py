@@ -118,6 +118,7 @@ def run_rsi_loop(
     task_spec_override: TaskSpec | None = None,
     event_callback: Callable[[dict[str, Any]], None] | None = None,
     control_hook: Callable[[str, int], None] | None = None,
+    stop_on_perfect_score: bool = False,
 ) -> RunSummary:
     """Execute a bounded, integrity-checked RSI loop inside `project_root`."""
     def emit(event_type: str, **payload: Any) -> None:
@@ -423,6 +424,11 @@ def run_rsi_loop(
             record=rec_dict,
             best_source=best_source,
         )
+        if stop_on_perfect_score and (
+            best_report.composite_score >= 1.0
+            or (best_report.accuracy >= 1.0 and best_report.unit_test_pass_rate >= 1.0)
+        ):
+            break
 
     manifest.verify()
     (versions_dir / "best_solver.py").write_text(best_source, encoding="utf-8")

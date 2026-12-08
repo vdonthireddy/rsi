@@ -274,15 +274,22 @@ class GenericLLMProposer:
         self.base_url = (
             base_url
             or os.environ.get("RSI_LLM_BASE_URL")
-            or "https://api.openai.com/v1"
+            or "http://127.0.0.1:11434/v1"
         ).rstrip("/")
-        self.model = model or os.environ.get("RSI_LLM_MODEL") or "gpt-4o-mini"
+        self.model = model or os.environ.get("RSI_LLM_MODEL") or "qwen3.8"
         self.timeout_seconds = timeout_seconds
 
+        is_local = any(
+            h in self.base_url for h in ("127.0.0.1", "localhost", "host.docker.internal", ":11434")
+        )
         if not self.api_key:
-            raise ValueError(
-                "LLM backend requires an API key (RSI_LLM_API_KEY, OPENAI_API_KEY, or UI config)."
-            )
+            if is_local:
+                self.api_key = "ollama"
+            else:
+                raise ValueError(
+                    "LLM backend requires an API key (RSI_LLM_API_KEY, OPENAI_API_KEY, or UI config)."
+                )
+        self._is_local = is_local
 
     def propose(
         self,
@@ -353,12 +360,22 @@ class GenericLLMProposer:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            opener = (
+                urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                if self._is_local
+                else urllib.request.build_opener()
+            )
+            with opener.open(req, timeout=self.timeout_seconds) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"LLM proposal request failed (HTTP {exc.code}): {err_body or exc.reason}") from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"LLM proposal request failed: {exc}") from exc
 
-        content = data["choices"][0]["message"]["content"]
+        content = data["choices"][0]["message"]["content"].strip()
+        if content.startswith("```"):
+            content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.DOTALL).strip()
         parsed = json.loads(content)
         return Proposal(
             version_label=str(parsed.get("version_label", f"v{cycle}-llm")),
