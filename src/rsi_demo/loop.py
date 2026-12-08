@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import difflib
 import hashlib
 import json
 from pathlib import Path
-from typing import Any
+import time
+from typing import Any, Callable
 
 from rsi_demo.evaluator import EvaluationReport
 from rsi_demo.guardrails import (
@@ -19,7 +21,7 @@ from rsi_demo.guardrails import (
     validate_max_cycles,
 )
 from rsi_demo.proposer import Proposer
-from rsi_demo.tasks import get_task_spec
+from rsi_demo.tasks import TaskSpec, get_task_spec
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,36 @@ def _sha256_text(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def _unified_diff(before: str, after: str, from_label: str = "before.py", to_label: str = "after.py") -> str:
+    lines = list(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=from_label,
+            tofile=to_label,
+            lineterm="",
+        )
+    )
+    return "".join(lines)
+
+
+def _report_to_dict(report: EvaluationReport) -> dict[str, Any]:
+    return {
+        "solver_version": report.solver_version,
+        "total_cases": report.total_cases,
+        "cases_passed": report.cases_passed,
+        "case_pass_rate": report.case_pass_rate,
+        "accuracy": report.accuracy,
+        "unit_tests_total": report.unit_tests_total,
+        "unit_tests_passed": report.unit_tests_passed,
+        "unit_test_pass_rate": report.unit_test_pass_rate,
+        "avg_latency_ms": report.avg_latency_ms,
+        "p95_latency_ms": report.p95_latency_ms,
+        "composite_score": report.composite_score,
+        "failures": [asdict(f) for f in report.failures],
+    }
+
+
 def run_rsi_loop(
     project_root: Path | str,
     max_cycles: int = HARD_MAX_CYCLES,
@@ -83,10 +115,22 @@ def run_rsi_loop(
     reset_to_baseline: bool = True,
     eval_timeout_seconds: float = 10.0,
     task: str = "text_parser",
+    task_spec_override: TaskSpec | None = None,
+    event_callback: Callable[[dict[str, Any]], None] | None = None,
+    control_hook: Callable[[str, int], None] | None = None,
 ) -> RunSummary:
     """Execute a bounded, integrity-checked RSI loop inside `project_root`."""
+    def emit(event_type: str, **payload: Any) -> None:
+        if event_callback is not None:
+            event_callback({"type": event_type, "ts": time.time(), "run_id": run_id, **payload})
+
+    def checkpoint(stage: str, cycle_num: int, message: str = "") -> None:
+        emit("stage_changed", node_id=stage, status="active", cycle=cycle_num, message=message)
+        if control_hook is not None:
+            control_hook(stage, cycle_num)
+
     validated_cycles = validate_max_cycles(max_cycles)
-    task_spec = get_task_spec(task)
+    task_spec = task_spec_override if task_spec_override is not None else get_task_spec(task)
     paths = SandboxPaths.from_project_root(
         project_root,
         solver_rel_path=task_spec.solver_rel_path,
@@ -99,6 +143,14 @@ def run_rsi_loop(
         proposer if proposer is not None else task_spec.mock_proposer_factory()
     )
 
+    emit(
+        "run_started",
+        task=task_spec.name,
+        entrypoint=task_spec.entrypoint,
+        proposer=active_proposer.name,
+        max_cycles=validated_cycles,
+    )
+
     run_dir = paths.ensure_mutable_target(paths.runs_dir / run_id)
     versions_dir = paths.ensure_mutable_target(run_dir / "versions")
     versions_dir.mkdir(parents=True, exist_ok=True)
@@ -106,6 +158,7 @@ def run_rsi_loop(
     summary_path = paths.ensure_mutable_target(run_dir / "summary.json")
 
     manifest.verify()
+    checkpoint("baseline", 0, f"Loading baseline for {task_spec.name}")
 
     if reset_to_baseline:
         baseline_source = paths.baseline_path.read_text(encoding="utf-8")
@@ -115,10 +168,17 @@ def run_rsi_loop(
 
     best_source = paths.solver_path.read_text(encoding="utf-8")
     validate_candidate_ast(best_source, entrypoint=task_spec.entrypoint)
+    checkpoint("runner", 0, "Evaluating baseline in isolated subprocess")
     best_report: EvaluationReport = task_spec.evaluate_fn(
         paths.project_root, eval_timeout_seconds
     )
     manifest.verify()
+    emit(
+        "baseline_evaluated",
+        cycle=0,
+        source=best_source,
+        report=_report_to_dict(best_report),
+    )
 
     baseline_report = best_report
     (versions_dir / "00_baseline_solver.py").write_text(best_source, encoding="utf-8")
@@ -130,6 +190,7 @@ def run_rsi_loop(
 
     for cycle in range(1, validated_cycles + 1):
         manifest.verify()
+        checkpoint("proposer", cycle, f"Cycle {cycle}: Analyzing failures & proposing improvement")
         proposal = active_proposer.propose(
             cycle=cycle,
             current_source=best_source,
@@ -137,7 +198,25 @@ def run_rsi_loop(
             history=history,
         )
         candidate_hash = _sha256_text(proposal.candidate_source)
+        diff_text = _unified_diff(
+            best_source,
+            proposal.candidate_source,
+            from_label=f"{best_report.solver_version}.py",
+            to_label=f"{proposal.version_label}.py",
+        )
+        emit(
+            "proposal_generated",
+            cycle=cycle,
+            version_label=proposal.version_label,
+            hypothesis=proposal.hypothesis,
+            rationale=proposal.rationale,
+            target_failure_tags=list(proposal.target_failure_tags),
+            candidate_source=proposal.candidate_source,
+            diff=diff_text,
+            candidate_sha256=candidate_hash,
+        )
 
+        checkpoint("guardrails", cycle, f"Cycle {cycle}: Checking AST safety & SHA-256 manifest")
         ast_passed = True
         ast_error: str | None = None
         try:
@@ -145,6 +224,15 @@ def run_rsi_loop(
         except GuardrailViolation as exc:
             ast_passed = False
             ast_error = str(exc)
+
+        emit(
+            "guardrails_checked",
+            cycle=cycle,
+            ast_passed=ast_passed,
+            ast_error=ast_error,
+            candidate_sha256=candidate_hash,
+            manifest_verified=True,
+        )
 
         if not ast_passed:
             rolled_back_count += 1
@@ -176,12 +264,22 @@ def run_rsi_loop(
             rec_dict = asdict(record)
             history.append(rec_dict)
             log_lines.append(json.dumps(rec_dict, sort_keys=True))
+            checkpoint("gate_rollback", cycle, f"Cycle {cycle}: AST guardrail blocked candidate")
+            emit(
+                "gate_decided",
+                cycle=cycle,
+                decision="rolled_back",
+                reason=record.decision_reason,
+                record=rec_dict,
+                best_source=best_source,
+            )
             continue
 
         # Write candidate inside sandbox and evaluate in an isolated subprocess.
         paths.ensure_mutable_target(paths.solver_path).write_text(
             proposal.candidate_source, encoding="utf-8"
         )
+        checkpoint("runner", cycle, f"Cycle {cycle}: Running tests & benchmark in subprocess")
         candidate_report: EvaluationReport | None = None
         eval_error: str | None = None
         try:
@@ -227,7 +325,30 @@ def run_rsi_loop(
             rec_dict = asdict(record)
             history.append(rec_dict)
             log_lines.append(json.dumps(rec_dict, sort_keys=True))
+            emit(
+                "evaluation_completed",
+                cycle=cycle,
+                report=None,
+                error=eval_error,
+            )
+            checkpoint("gate_rollback", cycle, f"Cycle {cycle}: Runtime crash/timeout -> rolled back")
+            emit(
+                "gate_decided",
+                cycle=cycle,
+                decision="rolled_back",
+                reason=record.decision_reason,
+                record=rec_dict,
+                best_source=best_source,
+            )
             continue
+
+        emit(
+            "evaluation_completed",
+            cycle=cycle,
+            report=_report_to_dict(candidate_report),
+            error=None,
+        )
+        checkpoint("evaluator", cycle, f"Cycle {cycle}: Scoring & checking acceptance gate")
 
         accepted, reason = check_candidate_acceptance(
             best_composite=best_report.composite_score,
@@ -289,6 +410,19 @@ def run_rsi_loop(
         rec_dict = asdict(record)
         history.append(rec_dict)
         log_lines.append(json.dumps(rec_dict, sort_keys=True))
+        checkpoint(
+            "gate_accept" if accepted else "gate_rollback",
+            cycle,
+            reason,
+        )
+        emit(
+            "gate_decided",
+            cycle=cycle,
+            decision=decision,
+            reason=reason,
+            record=rec_dict,
+            best_source=best_source,
+        )
 
     manifest.verify()
     (versions_dir / "best_solver.py").write_text(best_source, encoding="utf-8")
@@ -312,4 +446,5 @@ def run_rsi_loop(
         run_dir=str(run_dir.relative_to(paths.project_root)),
     )
     summary_path.write_text(json.dumps(summary.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    emit("run_completed", summary=summary.to_dict(), best_source=best_source)
     return summary

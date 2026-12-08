@@ -1,0 +1,18 @@
+services:
+  rsi-foundry:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rsi-foundry
+    ports:
+      - "8420:8420"
+    environment:
+      RSI_HOST: "0.0.0.0"
+      RSI_PORT: "8420"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      RSI_LLM_API_KEY: "${RSI_LLM_API_KEY:-}"
+      RSI_LLM_BASE_URL: "${RSI_LLM_BASE_URL:-https://api.openai.com/v1}"
+      RSI_LLM_MODEL: "${RSI_LLM_MODEL:-gpt-4o-mini}"
+    volumes:
+      - ./runs:/app/runs
+    restart: unless-stopped
